@@ -1,0 +1,135 @@
+npm init -y
+npm install express googleapis dotenv cookie-session
+
+GOOGLE_CLIENT_ID=your_client_id_here
+GOOGLE_CLIENT_SECRET=your_client_secret_here
+GOOGLE_REDIRECT_URI=http://localhost:3000/auth/google/callback
+SESSION_SECRET=some_random_secret
+
+
+
+// server.js
+const express = require('express');
+const dotenv = require('dotenv');
+const cookieSession = require('cookie-session');
+const { google } = require('googleapis');
+
+dotenv.config();
+
+const app = express();
+const port = 3000;
+
+// ---------------- OAuth2 client ----------------
+
+const oauth2Client = new google.auth.OAuth2(
+  process.env.GOOGLE_CLIENT_ID,
+  process.env.GOOGLE_CLIENT_SECRET,
+  process.env.GOOGLE_REDIRECT_URI
+);
+
+// Calendar + basic profile scopes
+const SCOPES = [
+  'https://www.googleapis.com/auth/calendar.readonly',
+  'openid',
+  'email',
+  'profile',
+];
+
+// ---------------- Sessions ----------------
+
+app.use(
+  cookieSession({
+    name: 'session',
+    keys: [process.env.SESSION_SECRET || 'dev_secret'],
+    maxAge: 24 * 60 * 60 * 1000, // 1 day
+  })
+);
+
+function requireAuth(req, res, next) {
+  if (!req.session.tokens) {
+    return res.status(401).json({ error: 'Not authenticated' });
+  }
+  next();
+}
+
+// ---------------- Routes ----------------
+
+// Step 1: send user to Google OAuth consent screen
+app.get('/auth/google', (req, res) => {
+  const url = oauth2Client.generateAuthUrl({
+    access_type: 'offline', // get refresh_token
+    scope: SCOPES,
+    prompt: 'consent',      // force consent, more likely to get refresh_token
+  });
+
+  res.redirect(url);
+});
+
+// Step 2: Google redirects back to this callback with ?code=...
+app.get('/auth/google/callback', async (req, res) => {
+  const code = req.query.code;
+
+  if (!code) {
+    return res.status(400).json({ error: 'Missing "code" query param' });
+  }
+
+  try {
+    const { tokens } = await oauth2Client.getToken(code);
+
+    // Save tokens in session (for production, store in DB)
+    req.session.tokens = tokens;
+
+    // Optional: get user info here
+    // oauth2Client.setCredentials(tokens);
+    // const oauth2 = google.oauth2({ auth: oauth2Client, version: 'v2' });
+    // const { data: userInfo } = await oauth2.userinfo.get();
+    // req.session.user = userInfo;
+
+    res.send('Google auth success. Now call /calendar to see your events.');
+  } catch (err) {
+    console.error('Error exchanging code:', err);
+    res.status(500).json({ error: 'Failed to authenticate with Google' });
+  }
+});
+
+// Step 3: use stored tokens to read Google Calendar
+app.get('/calendar', requireAuth, async (req, res) => {
+  try {
+    oauth2Client.setCredentials(req.session.tokens);
+
+    // Automatically update session if tokens refresh
+    oauth2Client.on('tokens', (tokens) => {
+      req.session.tokens = {
+        ...req.session.tokens,
+        ...tokens,
+      };
+    });
+
+    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+
+    const now = new Date().toISOString();
+    const result = await calendar.events.list({
+      calendarId: 'primary',
+      timeMin: now,
+      maxResults: 10,
+      singleEvents: true,
+      orderBy: 'startTime',
+    });
+
+    const events = result.data.items || [];
+
+    res.json(
+      events.map((e) => ({
+        id: e.id,
+        summary: e.summary,
+        start: e.start,
+        end: e.end,
+      }))
+    );
+  } catch (err) {
+    console.error('Error fetching events:', err);
+    res.status(500).json({ error: 'Failed to fetch calendar events' });
+  }
+});
+
+
